@@ -63,6 +63,9 @@ const THEMES: Record<ThemeName, Look> = {
 }
 const THEME_NAMES = Object.keys(THEMES) as ThemeName[]
 const isThemeName = (name: string): name is ThemeName => (THEME_NAMES as readonly string[]).includes(name)
+// The HUD's theme pills, beside model and effort, need this many inner columns;
+// narrower, one pill steps through the themes.
+const THEME_PILLS_COLUMNS = 124
 
 const VERBS: Record<string, string> = {
   Read: 'READ', Write: 'WRITE', Edit: 'PATCH', MultiEdit: 'PATCH', NotebookEdit: 'PATCH',
@@ -275,6 +278,24 @@ const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
 const EFFORT_LABELS: Record<string, string> = { medium: 'med' }
 const aliasOf = (id: string) => MODELS.find(name => id.includes(name)) ?? id
 
+// /effort saves a level per model, so a model switch changes the effort too.
+// The level each model last ran at in this session, read off its requests.
+const effortByModel = new Map<string, string>()
+
+type SavedEffort = { effortLevel?: unknown; modelSettings?: Record<string, { effortLevel?: unknown } | undefined> }
+
+// The level a model runs at: the one it last ran at here, else what /effort
+// saved for it, else the saved default; null where none is known yet.
+const effortOfModel = async ($: EngineInterface, alias: string) => {
+  const seen = effortByModel.get(alias)
+  if (seen !== undefined) return seen
+  const settings = (await $.settings.read().catch(() => undefined)) as SavedEffort | undefined
+  const perModel = Object.entries(settings?.modelSettings ?? {}).find(([id]) => aliasOf(id) === alias)?.[1]?.effortLevel
+  const level = perModel ?? settings?.effortLevel
+
+  return typeof level === 'string' && EFFORTS.includes(level) ? level : null
+}
+
 const switchModel = async ($: EngineInterface, name: string) => {
   const set = await $.config.set({ key: 'model', value: name })
   if (set.deny !== undefined) {
@@ -282,7 +303,27 @@ const switchModel = async ($: EngineInterface, name: string) => {
     return
   }
   await update($, model, () => name)
+  const level = await effortOfModel($, name)
+  await update($, effort, () => level)
   $.ui.toast(`[deck] model → ${name}`)
+}
+
+// What /effort answered: the level it set or reports, `auto` (no level), a
+// refusal with its reason, or text it does not recognise.
+type EffortAnswer = { kind: 'set'; level: string } | { kind: 'auto' } | { kind: 'refused'; reason: string } | { kind: 'other' }
+
+const EFFORT_REFUSED = /couldn't set effort|not applied|can't be set|unknown (option|argument)|usage: \/effort/i
+
+const effortAnswerOf = (text: string | undefined): EffortAnswer => {
+  const said = (text ?? '').replace(/\x1b\[[0-9;]*m/g, '').trim()
+  if (EFFORT_REFUSED.test(said)) {
+    const line = said.split('\n')[0] ?? said
+    return { kind: 'refused', reason: line.length > 90 ? `${line.slice(0, 89)}…` : line }
+  }
+  const level = /effort level(?: to|:)\s*(low|medium|high|xhigh|max)\b/i.exec(said)?.[1]
+  if (level !== undefined) return { kind: 'set', level: level.toLowerCase() }
+
+  return /effort (level )?set to auto|effort level: auto/i.test(said) ? { kind: 'auto' } : { kind: 'other' }
 }
 
 // Whether each path a draft named was there, kept briefly so typing stays cheap.
@@ -326,17 +367,81 @@ const checkPaths = async ($: EngineInterface, text: string, look: Look, cwd: str
   if (isChanged) await $.prompt.paint({ text, decorations: decorationsOf(text, look, cwd) })
 }
 
+// The draft's marks take the new colours at once, not at the next key.
+const repaintPrompt = async ($: EngineInterface) => {
+  if (await read($, isHidden)) return
+  const { text } = await $.prompt.read()
+  if (text.trim() === '') return
+  const look = THEMES[await read($, theme)]
+  await $.prompt.paint({ text, decorations: decorationsOf(text, look, (await read($, host)).cwd) })
+}
+
+// Claude Code's own colour theme for each palette (themes/, copied into
+// ~/.claude/themes/), so a switch recolours the whole session.
+const claudeThemeOf = (name: ThemeName) => `custom:cyberdeck-${name}`
+
+// Points Claude Code's theme at the palette's twin; why it stays, if it does.
+const syncClaudeTheme = async ($: EngineInterface, name: ThemeName): Promise<string | undefined> => {
+  const row = await $.config.list().then(rows => rows.find(one => one.key === 'theme'), () => undefined)
+  // A copy a plugin ships may carry a prefix; the row's own options name it.
+  const value = row?.options?.find(option => option.endsWith(`cyberdeck-${name}`)) ?? claudeThemeOf(name)
+  if (row?.value === value) return undefined
+  const set = await $.config.set({ key: 'theme', value }).catch((error: unknown) => ({
+    deny: error instanceof Error ? error.message : String(error),
+  }))
+
+  return set.deny
+}
+
+// Recolours everything live: every deck row redraws from the atom, the draft
+// is repainted, and Claude Code's theme follows unless the switch is for this
+// session only (Claude Code saves its theme as the default).
+const switchTheme = async ($: EngineInterface, name: ThemeName, isDefault: boolean) => {
+  await update($, theme, () => name)
+  void repaintPrompt($).catch(() => undefined)
+  if (!isDefault) return undefined
+  await $.store.set('theme', name)
+
+  return syncClaudeTheme($, name)
+}
+
+const pickTheme = async ($: EngineInterface, name: ThemeName) => {
+  const stays = await switchTheme($, name, true)
+  $.ui.toast(stays === undefined ? `[deck] theme → ${name}` : `[deck] theme → ${name} · Claude Code's colours stay: ${stays}`)
+}
+
 // A level clicked while a reply runs: Claude Code queues the /effort it runs
 // until the reply ends, so until then the deck sends the level itself.
 let pendingEffort: string | undefined
+// Each click's number: only the latest click's answer moves the switches.
+let effortClicks = 0
 
 const switchEffort = async ($: EngineInterface, level: string) => {
+  const click = ++effortClicks
+  const was = await read($, effort)
   pendingEffort = level
   await update($, effort, () => level)
   $.ui.toast(`[deck] effort → ${level}`)
-  await $.command.run({ command: 'effort', args: level }).finally(() => {
-    if (pendingEffort === level) pendingEffort = undefined
-  })
+  const said = await $.command.run({ command: 'effort', args: level }).then(
+    ran => ran.text,
+    (error: unknown) => `Couldn't set effort level: ${error instanceof Error ? error.message : String(error)}`,
+  )
+  if (click !== effortClicks) return
+  pendingEffort = undefined
+
+  // The switch shows what /effort did, not what was clicked.
+  const answer = effortAnswerOf(said)
+  if (answer.kind === 'refused') {
+    await update($, effort, () => was)
+    $.ui.toast(`[deck] effort stays${was === null ? '' : ` ${was}`}: ${answer.reason}`)
+  } else if (answer.kind === 'auto') {
+    await update($, effort, () => null)
+  } else if (answer.kind === 'set') {
+    await update($, effort, () => answer.level)
+    const current = await read($, model)
+    if (current !== null) effortByModel.set(current, answer.level)
+    if (answer.level !== level) $.ui.toast(`[deck] effort → ${answer.level} (${level} is not available here)`)
+  }
 }
 
 const startBoot = async ($: EngineInterface) => {
@@ -379,6 +484,9 @@ export const register: Register = on => {
     if (typeof modelRow?.value === 'string') {
       const alias = aliasOf(modelRow.value)
       await update($, model, () => alias)
+      // The effort switch is right before the first reply, not only after it.
+      const level = await effortOfModel($, alias)
+      if (level !== null) await update($, effort, () => level)
     }
     ticker?.cancel()
     ticker = $.clock.every(1000, () => void tick($).catch(() => undefined))
@@ -396,15 +504,19 @@ export const register: Register = on => {
       if (!isThemeName(arg)) {
         return { text: `[deck] unknown theme "${arg}". available: ${THEME_NAMES.join(' · ')}` }
       }
-      await update($, theme, () => arg)
       if (scope === 'here') {
-        return { text: `[deck] theme → ${arg} for this session only; new sessions keep the default` }
+        await switchTheme($, arg, false)
+        return { text: `[deck] theme → ${arg} for this session only; new sessions and Claude Code's own colours keep the default` }
       }
-      await $.store.set('theme', arg)
 
+      const stays = await switchTheme($, arg, true)
       const label = `${arg[0]?.toUpperCase() ?? ''}${arg.slice(1)}`
 
-      return { text: `[deck] theme → ${arg} · pick "CYBERDECK ${label}" in /theme to recolor the rest of Claude Code` }
+      return {
+        text: stays === undefined
+          ? `[deck] theme → ${arg} · Claude Code recoloured to "CYBERDECK ${label}"`
+          : `[deck] theme → ${arg} · Claude Code's colours stay (${stays}): pick "CYBERDECK ${label}" in /theme`,
+      }
     }
 
     if (verb === 'ops') {
@@ -429,11 +541,22 @@ export const register: Register = on => {
     return { text: hidden ? '[deck] HUD offline. /deck to reconnect.' : '[deck] HUD online.' }
   })
 
-  // A typed /effort or /model moves the HUD's switches at once.
+  // A typed /effort or /model moves the HUD's switches at once, by what the
+  // command answered: a refused level leaves the switch where it was.
   on('command.run', { command: 'effort' }, async ($, e, next) => {
     const ran = await next(e)
-    const level = (e.args ?? '').trim()
-    if (EFFORTS.includes(level)) await update($, effort, () => level)
+    // The deck's own clicks read their answer in switchEffort.
+    if (e.origin.kind === 'plugin' && e.origin.name === 'cyberdeck') return ran
+    const answer = effortAnswerOf(ran.text)
+    const typed = (e.args ?? '').trim()
+    const level = answer.kind === 'set' ? answer.level : answer.kind === 'other' && EFFORTS.includes(typed) ? typed : undefined
+    if (level !== undefined) {
+      await update($, effort, () => level)
+      const current = await read($, model)
+      if (current !== null) effortByModel.set(current, level)
+    } else if (answer.kind === 'auto') {
+      await update($, effort, () => null)
+    }
 
     return ran
   }).catch(($, e, next) => next(e))
@@ -444,9 +567,24 @@ export const register: Register = on => {
     if (name !== '') {
       const alias = aliasOf(name)
       await update($, model, () => alias)
+      const level = await effortOfModel($, alias)
+      await update($, effort, () => level)
     }
 
     return ran
+  }).catch(($, e, next) => next(e))
+
+  // A CYBERDECK theme picked in /theme or /config moves the deck along.
+  on('config.set', { key: 'theme' }, async ($, e, next) => {
+    const set = await next(e)
+    const picked = typeof set.value === 'string' ? /cyberdeck-([a-z]+)$/.exec(set.value)?.[1] : undefined
+    if (picked !== undefined && isThemeName(picked) && picked !== (await read($, theme))) {
+      await update($, theme, () => picked)
+      await $.store.set('theme', picked)
+      void repaintPrompt($).catch(() => undefined)
+    }
+
+    return set
   }).catch(($, e, next) => next(e))
 
   on('tool.call', async ($, e, next) => {
@@ -486,7 +624,11 @@ export const register: Register = on => {
       if (pendingEffort !== undefined && seen.effort !== undefined && seen.effort !== pendingEffort) {
         return yield* next({ ...e, effort: pendingEffort as ModelEffort })
       }
-      if (typeof seen.effort === 'string') await update($, effort, () => String(seen.effort))
+      if (typeof seen.effort === 'string') {
+        const level = seen.effort
+        effortByModel.set(seen.model, level)
+        await update($, effort, () => level)
+      }
     }
 
     return yield* next(e)
@@ -825,6 +967,22 @@ export const register: Register = on => {
             : <Text color={look.dim}>{` ${label} `}</Text>}
         </Button>
       )
+      // Each theme pill wears its own palette, so the row previews them all.
+      const activeTheme = await read($, theme)
+      const nextTheme = THEME_NAMES[(THEME_NAMES.indexOf(activeTheme) + 1) % THEME_NAMES.length] ?? 'matrix'
+      const themePills = inner >= THEME_PILLS_COLUMNS
+        ? THEME_NAMES.map(name => (
+          <Button key={`theme-${name}`} label={`theme ${name}`} plain onPress={() => void pickTheme($, name)}>
+            {name === activeTheme
+              ? <Text backgroundColor={THEMES[name].main} color="#000000" weight="bold">{` ${name} `}</Text>
+              : <Text color={THEMES[name].dim}>{` ${name} `}</Text>}
+          </Button>
+        ))
+        : (
+          <Button key="theme-next" label={`theme ${activeTheme}, next ${nextTheme}`} plain onPress={() => void pickTheme($, nextTheme)}>
+            <Text backgroundColor={look.main} color="#000000" weight="bold">{` ${activeTheme} ▸ `}</Text>
+          </Button>
+        )
 
       rows = [
         <Box flexDirection="row" justifyContent="space-between">
@@ -907,6 +1065,10 @@ export const register: Register = on => {
             {EFFORTS.map(level =>
               pillOf(`effort-${level}`, EFFORT_LABELS[level] ?? level, activeEffort === level, () => void switchEffort($, level)),
             )}
+          </Box>
+          <Box flexDirection="row">
+            <Text color={look.dim}>theme </Text>
+            {themePills}
           </Box>
         </Box>,
       ]

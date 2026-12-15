@@ -1,4 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
+import type { Mounted } from 'claude-code/testing'
 import type { On, SessionRateLimit } from 'claude-code'
 
 import Decrypt from '../hooks/decrypt.client'
@@ -111,19 +112,102 @@ test('the deck boots, then shows live telemetry and logs ops', async ($, on) => 
   }
 })
 
-test('/deck switches themes and says which exist', async ($, on) => {
+// Claude Code's /config rows as the engine lists them, with the theme row.
+const configRows = (on: On, theme: { value: string }, sets: unknown[], deny?: string) => {
+  const row = (key: string, value: string) => ({ key, label: key, kind: 'choice', value, provider: { plugin: 'engine', tier: 'core' }, isLocked: false }) as const
+  on('config.list', () => ({ value: [row('model', 'claude-opus-5-5'), row('theme', theme.value)] }))
+  on('config.set', (_, e) => {
+    sets.push(e.value)
+    if (deny !== undefined) return { deny }
+    if (e.key === 'theme' && typeof e.value === 'string') theme.value = e.value
+    return { value: e.value }
+  })
+}
+
+test('/deck theme recolours the deck and Claude Code at once', async ($, on) => {
   const toasts: string[] = []
+  const sets: unknown[] = []
+  const claudeTheme = { value: 'dark-daltonized' }
   mock.clock(on)
   engine(on, toasts)
+  configRows(on, claudeTheme, sets)
 
   expect((await $.command.run({ ...COMMAND, command: 'deck', args: 'theme neon' })).text).toBe(
-    '[deck] theme → neon · pick "CYBERDECK Neon" in /theme to recolor the rest of Claude Code',
+    '[deck] theme → neon · Claude Code recoloured to "CYBERDECK Neon"',
   )
+  expect(claudeTheme.value).toBe('custom:cyberdeck-neon')
   expect((await $.command.run({ ...COMMAND, command: 'deck', args: 'theme glacier' })).text).toContain('CYBERDECK Glacier')
+  expect(claudeTheme.value).toBe('custom:cyberdeck-glacier')
+  // Only for this session: Claude Code would save its theme, so it is left alone.
   expect((await $.command.run({ ...COMMAND, command: 'deck', args: 'theme blood here' })).text).toContain('this session only')
+  expect(sets).toEqual(['custom:cyberdeck-neon', 'custom:cyberdeck-glacier'])
   expect((await $.command.run({ ...COMMAND, command: 'deck', args: 'theme pink' })).text).toContain('matrix · neon · blood · amber · ghost · glacier')
   expect((await $.command.run({ ...COMMAND, command: 'deck', args: '' })).text).toContain('HUD offline')
   expect((await $.command.run({ ...COMMAND, command: 'deck', args: '' })).text).toContain('HUD online')
+})
+
+test('a theme Claude Code refuses still recolours the deck and says why', async ($, on) => {
+  mock.clock(on)
+  engine(on, [])
+  configRows(on, { value: 'dark' }, [], 'only its dialog changes it')
+
+  expect((await $.command.run({ ...COMMAND, command: 'deck', args: 'theme amber' })).text).toBe(
+    '[deck] theme → amber · Claude Code\'s colours stay (only its dialog changes it): pick "CYBERDECK Amber" in /theme',
+  )
+})
+
+const WIDE = { columns: 160, rows: 40, isFullscreen: true }
+
+test('the HUD theme pills recolour everything live, and narrow it steps through them', async ($, on) => {
+  const toasts: string[] = []
+  const sets: unknown[] = []
+  const painted: string[] = []
+  const claudeTheme = { value: 'dark' }
+  const clock = mock.clock(on, { now: 3_600_000 })
+  engine(on, toasts)
+  configRows(on, claudeTheme, sets)
+  on('prompt.read', () => ({ value: { text: 'fix src/app.ts', cursor: 14 } }))
+  on('prompt.paint', (_, e) => {
+    painted.push(e.text ?? '')
+    return { value: { isPainted: true, text: e.text ?? '', cursor: 0 } }
+  })
+  await $.session.start({ cwd: '/home/op/proj', surface: 'terminal', isInteractive: true })
+  await clock.advance(3000)
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal', viewport: WIDE })
+  for (const name of ['matrix', 'neon', 'blood', 'amber', 'ghost', 'glacier']) {
+    expect(await ui.find({ type: 'Button', key: `theme-${name}` })).toBeDefined()
+  }
+  await ui.press({ key: 'theme-neon' })
+  expect(toasts).toContain('[deck] theme → neon')
+  expect(claudeTheme.value).toBe('custom:cyberdeck-neon')
+  expect(painted).toEqual(['fix src/app.ts'])
+  // The frame redraws in the new palette with no command typed.
+  expect((await ui.find({ type: 'Text', text: ' neon ' }))?.props).toMatchObject({ backgroundColor: '#00e5ff' })
+  await ui.unmount()
+
+  const narrow = await $.ui.mount({ ...BAND, surface: 'terminal', viewport: { columns: 100, rows: 40, isFullscreen: true } })
+  expect(await narrow.find({ type: 'Button', key: 'theme-matrix' })).toBeUndefined()
+  await narrow.press({ key: 'theme-next' })
+  expect(claudeTheme.value).toBe('custom:cyberdeck-blood')
+  await narrow.unmount()
+})
+
+test('a CYBERDECK theme picked in /config moves the deck along', async ($, on) => {
+  mock.clock(on)
+  engine(on, [])
+  on('config.set', (_, e) => ({ value: e.value }))
+
+  await $.config.set({
+    key: 'theme',
+    value: 'custom:cyberdeck-ghost',
+    previous: 'dark',
+    provider: { plugin: 'engine', tier: 'core' },
+    origin: { kind: 'composer' },
+  })
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal', viewport: WIDE })
+  expect((await ui.find({ type: 'Text', text: ' ghost ' }))?.props).toMatchObject({ backgroundColor: '#e6e6e6' })
+  await ui.unmount()
 })
 
 test('a passing suite and a commit get their own toasts', async ($, on) => {
@@ -375,6 +459,54 @@ test('the HUD switches model and effort with one click each', async ($, on) => {
   await ui.unmount()
 })
 
+// The lit pill is a solid block in the theme's main colour (matrix here).
+const effortPillOn = async (ui: Mounted<'terminal', 'PromptHint'>, label: string) =>
+  (await ui.find({ type: 'Text', text: ` ${label} ` }))?.props.backgroundColor === '#00ff41' ? true : undefined
+
+test('a level /effort refuses snaps the switch back and says why', async ($, on) => {
+  const toasts: string[] = []
+  mock.clock(on, { now: 3_600_000 })
+  engine(on, toasts)
+  on('command.run', { command: 'effort' }, (_, e) =>
+    e.args === 'max'
+      ? { text: "Couldn't set effort level: max isn't available on Sonnet" }
+      : { text: `Set effort level to ${e.args} (saved as your default for new sessions)` },
+  )
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal', viewport: WIDE })
+  await ui.press({ key: 'effort-high' })
+  expect(await effortPillOn(ui, 'high')).toBeDefined()
+  await ui.press({ key: 'effort-max' })
+  expect(await effortPillOn(ui, 'max')).toBeUndefined()
+  expect(await effortPillOn(ui, 'high')).toBeDefined()
+  expect(toasts.at(-1)).toBe("[deck] effort stays high: Couldn't set effort level: max isn't available on Sonnet")
+  await ui.unmount()
+})
+
+test('a model switch shows that model\'s own effort, and a typed /effort is read from its answer', async ($, on) => {
+  mock.clock(on, { now: 3_600_000 })
+  engine(on, [])
+  on('config.set', (_, e) => ({ value: e.value }))
+  on('settings.read', () => ({
+    value: { effortLevel: 'high', modelSettings: { 'claude-opus-5-5': { effortLevel: 'xhigh' }, 'claude-sonnet-5-5': { effortLevel: 'low' } } },
+  }))
+  on('command.run', { command: 'effort' }, () => ({ text: 'Set effort level to medium (this session only)' }))
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal', viewport: WIDE })
+  await ui.press({ key: 'model-sonnet' })
+  expect(await effortPillOn(ui, 'low')).toBeDefined()
+  await ui.press({ key: 'model-opus' })
+  expect(await effortPillOn(ui, 'xhigh')).toBeDefined()
+  // A model with nothing saved for it runs at the saved default.
+  await ui.press({ key: 'model-fable' })
+  expect(await effortPillOn(ui, 'high')).toBeDefined()
+
+  // The picker gives no level in its arguments; the answer names it.
+  await $.command.run({ ...COMMAND, command: 'effort', args: '' })
+  expect(await effortPillOn(ui, 'med')).toBeDefined()
+  await ui.unmount()
+})
+
 test('the ops pane logs while a turn runs and rains once idle', async ($, on) => {
   const clock = mock.clock(on, { now: 3_600_000 })
   engine(on, [])
@@ -429,6 +561,9 @@ test('the decrypt client scrambles, resolves to the text, then says so', async (
     },
     columns: 60,
     rows: 2,
+    beneath: [],
+    isWindowFocused: true,
+    isMotionReduced: false,
     every: (_ms: number, fn: () => void) => {
       timers.push(fn)
       return () => void timers.splice(timers.indexOf(fn), 1)

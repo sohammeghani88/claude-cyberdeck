@@ -27,7 +27,10 @@ In the desktop app, where `/plugin` does not run: click **+** next to the prompt
 ## What you get
 
 - **HUD under the prompt box**: context, CPU and RAM gauges, GPU and VRAM below them, CPU and GPU temperatures, 5-hour and 7-day plan usage with reset
-  times, and one-click **model** and **effort** switches.
+  times, and one-click **model**, **effort** and **theme** switches. A theme pill recolours everything at
+  once in the running session: the HUD, the banner, your messages, tool rows, the prompt box marks and
+  Claude Code's own colours. The effort switch shows what `/effort` really set, snaps back with the reason
+  when a level is refused, and follows each model's own saved level when you switch models.
 - **Git radar** beside the branch: `⎇ main ↑2 ✎3 +48 −12` is 2 commits not pushed, 3 changed files,
   and the lines added and removed since the last commit. It reads the local repository only, after
   each edit, each git command and each reply.
@@ -46,14 +49,14 @@ In the desktop app, where `/plugin` does not run: click **+** next to the prompt
 | Command | Does |
 | --- | --- |
 | `/deck` | Turns everything off and on |
-| `/deck theme <matrix\|neon\|blood\|amber\|ghost\|glacier>` | Recolours the deck and makes it the default |
-| `/deck theme <name> here` | Recolours this session only |
+| `/deck theme <matrix\|neon\|blood\|amber\|ghost\|glacier>` | Recolours the deck and Claude Code live, and makes it the default |
+| `/deck theme <name> here` | Recolours the deck for this session only (Claude Code's colours stay) |
 | `/deck ops` | Opens the ops log / Matrix rain panel |
 | `/deck boot` | Replays the boot sequence |
 
 ## Themes
 
-Six palettes, switched with `/deck theme <name>`:
+Six palettes, switched with the theme pills in the HUD or `/deck theme <name>`:
 
 | `matrix` | `neon` |
 | --- | --- |
@@ -65,8 +68,9 @@ Six palettes, switched with `/deck theme <name>`:
 
 ## Matching Claude Code themes
 
-`themes/` holds a Claude Code colour theme for each palette. Copy them into `~/.claude/themes/`, restart
-Claude Code once, then pick **CYBERDECK …** in `/theme`.
+`themes/` holds a Claude Code colour theme for each palette. Copy them into `~/.claude/themes/` and
+restart Claude Code once. From then on a theme switch in the deck also switches Claude Code's theme, and
+picking **CYBERDECK …** in `/theme` moves the deck along with it.
 
 ## Notes
 
