@@ -66,6 +66,10 @@ const isThemeName = (name: string): name is ThemeName => (THEME_NAMES as readonl
 // The HUD's theme pills, beside model and effort, need this many inner columns;
 // narrower, one pill steps through the themes.
 const THEME_PILLS_COLUMNS = 124
+// Model (34), effort (35) and the one theme pill (17) share a row from this
+// many inner columns, a gap between each; model and effort alone from the next.
+const SWITCHES_COLUMNS = 88
+const TWO_SWITCHES_COLUMNS = 70
 
 const VERBS: Record<string, string> = {
   Read: 'READ', Write: 'WRITE', Edit: 'PATCH', MultiEdit: 'PATCH', NotebookEdit: 'PATCH',
@@ -466,6 +470,11 @@ const tick = async ($: EngineInterface) => {
   // Each nvidia-smi call keeps the GPU up a while, so it is asked less often.
   if (second % 10 === 0 && !(await read($, isHidden))) await sampleGpu($)
 }
+
+// The columns of the footer's row, as the status line's site last said. The
+// viewport's are the conversation's, which a docked pane takes some of; the
+// footer still runs under both.
+let footerColumns: number | undefined
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
@@ -874,6 +883,13 @@ export const register: Register = on => {
     )
   })
 
+  // Asked with no status line set too, and again whenever its width changes.
+  on('ui.render', { component: 'StatusLine' }, ($, e, next) => {
+    footerColumns = e.props.columns
+
+    return next(e)
+  })
+
   // The HUD sits under the prompt box: the engine's own hint line (shortcuts,
   // esc to interrupt), then the deck in its frame.
   on('ui.render', { component: 'PromptHint' }, async ($, e, next) => {
@@ -887,9 +903,10 @@ export const register: Register = on => {
     const at = await read($, now)
     const place = await read($, host)
     const step = await read($, boot)
-    // The deck spans the screen: the hint's indent takes two columns, the
-    // frame's borders and padding four more.
-    const width = Math.max(24, (e.viewport?.columns ?? 100) - 2)
+    // The deck spans the screen, past the footer's two columns of padding on
+    // the right: the hint's indent takes two columns, the frame's borders and
+    // padding four more.
+    const width = Math.max(24, footerColumns === undefined ? (e.viewport?.columns ?? 100) - 2 : footerColumns + 2)
     const inner = width - 4
     const isBlinkOn = Math.floor(at / 1000) % 2 === 0
     let rows
@@ -983,6 +1000,31 @@ export const register: Register = on => {
             <Text backgroundColor={look.main} color="#000000" weight="bold">{` ${activeTheme} ▸ `}</Text>
           </Button>
         )
+      const modelSwitch = (
+        <Box flexDirection="row">
+          <Text color={look.dim}>model </Text>
+          {MODELS.map(name => pillOf(`model-${name}`, name, activeModel === name, () => void switchModel($, name)))}
+        </Box>
+      )
+      const effortSwitch = (
+        <Box flexDirection="row">
+          <Text color={look.dim}>effort </Text>
+          {EFFORTS.map(level =>
+            pillOf(`effort-${level}`, EFFORT_LABELS[level] ?? level, activeEffort === level, () => void switchEffort($, level)),
+          )}
+        </Box>
+      )
+      const themeSwitch = (
+        <Box flexDirection="row">
+          <Text color={look.dim}>theme </Text>
+          {themePills}
+        </Box>
+      )
+      // Too narrow for one row, they take more: squeezed, their words would wrap.
+      const switchRows =
+        inner >= SWITCHES_COLUMNS ? [[modelSwitch, effortSwitch, themeSwitch]]
+        : inner >= TWO_SWITCHES_COLUMNS ? [[modelSwitch, effortSwitch], [themeSwitch]]
+        : [[modelSwitch], [effortSwitch], [themeSwitch]]
 
       rows = [
         <Box flexDirection="row" justifyContent="space-between">
@@ -1055,22 +1097,9 @@ export const register: Register = on => {
             ))}
           </Box>
         ),
-        <Box flexDirection="row" justifyContent="space-between">
-          <Box flexDirection="row">
-            <Text color={look.dim}>model </Text>
-            {MODELS.map(name => pillOf(`model-${name}`, name, activeModel === name, () => void switchModel($, name)))}
-          </Box>
-          <Box flexDirection="row">
-            <Text color={look.dim}>effort </Text>
-            {EFFORTS.map(level =>
-              pillOf(`effort-${level}`, EFFORT_LABELS[level] ?? level, activeEffort === level, () => void switchEffort($, level)),
-            )}
-          </Box>
-          <Box flexDirection="row">
-            <Text color={look.dim}>theme </Text>
-            {themePills}
-          </Box>
-        </Box>,
+        ...switchRows.map(switches => (
+          <Box flexDirection="row" justifyContent="space-between">{switches}</Box>
+        )),
       ]
     }
 

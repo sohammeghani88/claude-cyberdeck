@@ -193,6 +193,56 @@ test('the HUD theme pills recolour everything live, and narrow it steps through 
   await narrow.unmount()
 })
 
+// Each row of the deck that holds switches, as the text it shows.
+const switchRowsOf = async (ui: Mounted<'terminal', 'PromptHint'>) => {
+  const rows = await ui.findAll({ type: 'Box' })
+
+  return rows
+    .filter(row => (row.props as { justifyContent?: string }).justifyContent === 'space-between')
+    .map(row => row.text)
+    .filter(text => /model |effort |theme /.test(text))
+}
+
+test('a docked pane leaves the deck as wide as the footer', async ($, on) => {
+  const clock = mock.clock(on, { now: 3_600_000 })
+  engine(on, [])
+  await $.session.start({ cwd: '/home/op/proj', surface: 'terminal', isInteractive: true })
+  await clock.advance(3000)
+
+  // A pane docked in a 160-column terminal: the conversation keeps 88 of them,
+  // the footer all but its padding.
+  const docked = { columns: 88, rows: 40, isFullscreen: true }
+  await $.ui.render({
+    component: 'StatusLine',
+    requestId: 'status',
+    surface: 'terminal',
+    viewport: docked,
+    props: { text: null, isManaged: false, isWorking: false, maxRows: 5, columns: 156 },
+  })
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal', viewport: docked })
+  const frame = (await ui.findAll({ type: 'Box' })).find(box => 'borderStyle' in box.props)
+  expect(frame?.props).toMatchObject({ width: 158 })
+  expect(await ui.find({ type: 'Button', key: 'theme-glacier' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('the switches take more rows rather than wrap in a narrow terminal', async ($, on) => {
+  const clock = mock.clock(on, { now: 3_600_000 })
+  engine(on, [])
+  await $.session.start({ cwd: '/home/op/proj', surface: 'terminal', isInteractive: true })
+  await clock.advance(3000)
+
+  for (const [columns, count] of [[160, 1], [94, 1], [93, 2], [88, 2], [76, 2], [75, 3], [60, 3]] as const) {
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal', viewport: { columns, rows: 40, isFullscreen: true } })
+    const rows = await switchRowsOf(ui)
+    expect(rows).toHaveLength(count)
+    // The frame's borders and padding, and the hint's indent, take six.
+    for (const row of rows) expect(row.length).toBeLessThanOrEqual(columns - 6)
+    for (const key of ['model-opus', 'effort-max']) expect(await ui.find({ type: 'Button', key })).toBeDefined()
+    await ui.unmount()
+  }
+})
+
 test('a CYBERDECK theme picked in /config moves the deck along', async ($, on) => {
   mock.clock(on)
   engine(on, [])
